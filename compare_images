@@ -81,6 +81,8 @@ Examples:
   compare_images ~/Pictures/card ~/Pictures/archive
   compare_images -v --hash /Volumes/SD/DCIM ~/Photos/2024
   compare_images A B --move --dry-run
+  compare_images A B --pattern '*.CR3'          # raw files only
+  compare_images A B --regex '^IMG_0[0-4]'      # names by regular expression
   compare_images A B --move --yes
   compare_images A B --to ~/Photos/to-import
   compare_images -1 A B --copy          # top level of A only; copy into B
@@ -94,8 +96,10 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -145,8 +149,20 @@ class ImageFile:
         return self._sha
 
 
-def scan(root: Path, recursive: bool = True) -> list[ImageFile]:
-    """Collect image files under root (only root itself if not recursive)."""
+def make_name_filter(globs: list[str] | None, regexes: list[str] | None):
+    """Return a function name -> bool, or None if no patterns were given.
+    A name passes if it matches ANY glob (whole name) or ANY regex (searched
+    anywhere in the name); matching is case-insensitive."""
+    pats = [re.compile(fnmatch.translate(g), re.IGNORECASE) for g in globs or []]
+    pats += [re.compile(r, re.IGNORECASE) for r in regexes or []]
+    if not pats:
+        return None
+    return lambda name: any(p.search(name) for p in pats)
+
+
+def scan(root: Path, recursive: bool = True, name_ok=None) -> list[ImageFile]:
+    """Collect image files under root (only root itself if not recursive).
+    If name_ok is given, only files whose name it accepts are collected."""
     files: list[ImageFile] = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
         # skip hidden folders (.Trashes, .Spotlight-V100, ...)
@@ -156,6 +172,8 @@ def scan(root: Path, recursive: bool = True) -> list[ImageFile]:
             if fn.startswith("._"):          # macOS AppleDouble junk
                 continue
             if os.path.splitext(fn)[1].lower() not in IMAGE_EXTS:
+                continue
+            if name_ok is not None and not name_ok(fn):
                 continue
             p = Path(dirpath) / fn
             try:
@@ -550,6 +568,16 @@ def main(argv=None) -> int:
     ap.add_argument("-1", "--no-recurse-a", action="store_true",
                     help="only look at files directly in A, not in its "
                          "subfolders (other folders are still searched recursively)")
+    ap.add_argument("--pattern", action="append", metavar="GLOB",
+                    help="only consider files whose name matches this shell-style "
+                         "pattern, e.g. '*.CR3' or 'IMG_1*' (case-insensitive; "
+                         "quote it so the shell doesn't expand it). May be "
+                         "repeated: a file matching any pattern is included")
+    ap.add_argument("--regex", action="append", metavar="REGEX",
+                    help="like --pattern, but a regular expression searched for "
+                         "in the file name, e.g. '\\.(cr3|jpg)$' "
+                         "(case-insensitive; may be repeated, and combined "
+                         "with --pattern)")
     ap.add_argument("--summary", action="store_true",
                     help="don't show the per-folder totals of files scanned; "
                          "just the comparison")
@@ -596,6 +624,10 @@ def main(argv=None) -> int:
     ap.add_argument("--no-prompt", action="store_true",
                     help="without --move/--copy/--to, don't offer to move/copy files into B; just report")
     args = ap.parse_args(argv)
+    try:
+        name_ok = make_name_filter(args.pattern, args.regex)
+    except re.error as e:
+        ap.error(f"bad --regex: {e}")
 
     n = len(args.folders)
     if n == 1 and (args.move or args.copy or args.to is not None):
@@ -640,7 +672,12 @@ def main(argv=None) -> int:
     for i, (label, p) in enumerate(zip(labels, roots)):
         note = "   (top level only)" if i == 0 and args.no_recurse_a else ""
         print(f"{label}: {p}{note}")
-    files = [scan(p, recursive=not (i == 0 and args.no_recurse_a))
+    if name_ok is not None:
+        shown = [f"'{g}'" for g in args.pattern or []] + \
+                [f"/{r}/" for r in args.regex or []]
+        print(f"Only files named: {' or '.join(shown)}")
+    files = [scan(p, recursive=not (i == 0 and args.no_recurse_a),
+                  name_ok=name_ok)
              for i, p in enumerate(roots)]
     subsets, combo_groups, dups = compare(files, args.match, args.hash)
 
