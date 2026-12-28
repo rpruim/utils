@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""
+compare_images -- compare two or more photo folders (JPG + camera raw),
+recursively.
+
+Folders are labelled A, B, C, ... in the order given.  With two folders it
+reports how many image files (and how much storage) are
+  * in both folders,
+  * only in folder A,
+  * only in folder B.
+With three or more it reports every combination of folders: in all of them,
+in each smaller group only (e.g. "In A+C only"), and only in each folder.
+(With 5+ folders, combinations with no files are left out.)
+It can optionally move or copy the "only in A" files to another folder.
+With a single folder it searches that folder for duplicates.
+
+How "the same file" is decided (--match):
+  name     (default) same file name (case-insensitive) AND same size in bytes,
+           regardless of which subfolder it is in.
+  path     same path relative to the folder root (case-insensitive) AND same size.
+  content  same bytes (SHA-256), regardless of name or location.
+
+  --hash   with "name" or "path": additionally require identical content
+           (SHA-256).  Only files that already match on name/path + size are
+           hashed, so this is much cheaper than hashing everything.
+
+Matching is set-based: a file in A counts as "in both" if ANY file in B has
+the same key (and vice versa).  So if A contains two identical copies of
+IMG_0001.CR2 and B contains one, both A copies count as "in both" -- neither
+is moved.
+
+Counts and sizes in the comparison are of distinct photos (one copy of each).
+If a folder holds more than one copy of a photo, a line under that
+combination with the folder's letter in the "dup" column shows how many
+extra copies there are and how much space they take.  -v lists the duplicate groups.
+
+Deleting duplicates (--delete-duplicates), in one folder or several:
+  Within each folder, one copy of each duplicate group is kept and the rest
+  are deleted.  Copies are never deleted across folders -- a photo that is
+  in both A and B is not a duplicate unless one folder holds it twice.
+  --keep (required) picks the copy to keep: shortest / longest (fewest /
+  most subfolders, then shortest / longest path), first (alphabetical by
+  path), oldest or newest (file modification time).
+  Before anything is deleted every copy is checked against the kept one by
+  SHA-256; copies that only match by name and size are left alone.
+  Files go to the macOS Trash (Finder's Put Back works) unless --permanent
+  is given.  You're asked to confirm unless --yes is given; --dry-run shows
+  what would be kept and deleted.  Duplicates are removed before any
+  --move/--copy.
+
+Only these extensions are considered (case-insensitive):
+  .jpg .jpeg  and raw: .cr2 .cr3 .crw .nef .nrw .arw .srf .sr2 .raf .orf
+  .rw2 .pef .dng .raw .rwl .srw .x3f .3fr .iiq .erf .kdc .mrw
+macOS "._*" resource-fork files and hidden folders are ignored.
+All folders are searched recursively; with --no-recurse-a (-1) only the
+files directly inside A are considered (the others are still searched
+recursively).
+
+Moving or copying (only-in-A files):
+  --move         move them into folder B, keeping their subfolder structure
+                 (A/2023/trip/IMG_1.CR2 -> B/2023/trip/IMG_1.CR2).
+  --copy         same, but copy them (A is left untouched).
+  --to DIR       move (or with --copy, copy) into DIR instead of B.
+                 --to on its own implies --move.
+  With 3 or more folders there is no default destination: --to DIR is
+  required to move or copy.
+  With two folders and none of these options, if you're at a terminal
+  you'll be asked (y/N) whether to move them into B.  Use --no-prompt to
+  only report.
+  Existing files are never overwritten: they are skipped (default) or the
+  moved file gets a " (1)", " (2)" ... suffix with --on-conflict rename.
+  You are asked to confirm (y/N) before anything moves unless --yes is given.
+  --dry-run shows what would be moved without touching anything.
+  --progress (-p) / --no-progress turn the progress line (bar, %, files, bytes,
+  speed, ETA) on or off; by default it is shown when output is a terminal.
+  Before moving, free space on the destination volume is checked; if the
+  files won't all fit, it warns and moves/copies nothing (exit status 3).
+  Moves within one volume need no extra space; copies always do.
+
+Examples:
+  compare_images ~/Pictures/card ~/Pictures/archive
+  compare_images -v --hash /Volumes/SD/DCIM ~/Photos/2024
+  compare_images A B --move --dry-run
+  compare_images A B --move --yes
+  compare_images A B --to ~/Photos/to-import
+  compare_images -1 A B --copy          # top level of A only; copy into B
+  compare_images card laptop backup     # 3-way comparison
+  compare_images card laptop backup --copy --to ~/Photos/new -p
+  compare_images ~/Photos                       # find duplicates in one folder
+  compare_images ~/Photos --delete-duplicates --keep shortest --dry-run
+  compare_images A B C --delete-duplicates --keep oldest
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+IMAGE_EXTS = {
+    ".jpg", ".jpeg",
+    ".cr2", ".cr3", ".crw",          # Canon
+    ".nef", ".nrw",                  # Nikon
+    ".arw", ".srf", ".sr2",          # Sony
+    ".raf",                          # Fujifilm
+    ".orf",                          # Olympus / OM System
+    ".rw2", ".rwl", ".raw",          # Panasonic / Leica / generic
+    ".pef",                          # Pentax
+    ".dng",                          # Adobe / many phones
+    ".srw",                          # Samsung
+    ".x3f",                          # Sigma
+    ".3fr",                          # Hasselblad
+    ".iiq",                          # Phase One
+    ".erf",                          # Epson
+    ".kdc",                          # Kodak
+    ".mrw",                          # Minolta
+}
+
+
+@dataclass
+class ImageFile:
+    path: Path      # absolute path
+    rel: Path       # path relative to the folder root
+    size: int
+    _sha: str | None = None
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    def sha256(self) -> str:
+        if self._sha is None:
+            h = hashlib.sha256()
+            with open(self.path, "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            self._sha = h.hexdigest()
+        return self._sha
+
+
+def scan(root: Path, recursive: bool = True) -> list[ImageFile]:
+    """Collect image files under root (only root itself if not recursive)."""
+    files: list[ImageFile] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
+        # skip hidden folders (.Trashes, .Spotlight-V100, ...)
+        dirnames[:] = (sorted(d for d in dirnames if not d.startswith("."))
+                       if recursive else [])
+        for fn in sorted(filenames):
+            if fn.startswith("._"):          # macOS AppleDouble junk
+                continue
+            if os.path.splitext(fn)[1].lower() not in IMAGE_EXTS:
+                continue
+            p = Path(dirpath) / fn
+            try:
+                st = p.stat()
+            except OSError as e:
+                print(f"warning: cannot stat {p}: {e}", file=sys.stderr)
+                continue
+            if not p.is_file():
+                continue
+            files.append(ImageFile(p, p.relative_to(root), st.st_size))
+    return files
+
+
+def _walk_error(err: OSError) -> None:
+    print(f"warning: cannot read {err.filename}: {err.strerror}", file=sys.stderr)
+
+
+def base_key(f: ImageFile, match: str):
+    if match == "name":
+        return (f.name.lower(), f.size)
+    if match == "path":
+        return (f.rel.as_posix().lower(), f.size)
+    raise ValueError(match)
+
+
+def in_two_or_more(sets: list[set]) -> set:
+    """Values that occur in at least two of the given sets."""
+    seen, common = set(), set()
+    for s in sets:
+        common |= seen & s
+        seen |= s
+    return common
+
+
+def compare(folders: list[list[ImageFile]], match: str, use_hash: bool):
+    """Split files by which folders contain them.
+
+    Returns (subsets, combo_groups, dups):
+      subsets: {frozenset of folder indexes: {folder index: [files]}} -- e.g.
+               subsets[frozenset({0})][0] are the files only in the first folder.
+      combo_groups: {frozenset: {key: {folder index: [files with that key]}}}
+               -- one entry per distinct photo in that combination.
+      dups:    per folder, the groups of files sharing a key within that folder.
+    """
+    if match == "content":
+        # Only hash files whose size occurs in at least two folders.
+        common = in_two_or_more([{f.size for f in fs} for fs in folders])
+        def key(f):
+            return (f.size, f.sha256()) if f.size in common else ("nohash", id(f))
+    elif use_hash:
+        # Only hash files whose name/path+size occurs in at least two folders.
+        common = in_two_or_more([{base_key(f, match) for f in fs} for fs in folders])
+        def key(f):
+            k = base_key(f, match)
+            return k + (f.sha256(),) if k in common else k
+    else:
+        def key(f):
+            return base_key(f, match)
+
+    groups: list[dict] = []
+    for fs in folders:
+        g: dict = defaultdict(list)
+        for f in fs:
+            g[key(f)].append(f)
+        groups.append(g)
+
+    subsets: dict = defaultdict(lambda: defaultdict(list))
+    combo_groups: dict = defaultdict(dict)
+    for i, g in enumerate(groups):
+        for k, fs in g.items():
+            members = frozenset(j for j, other in enumerate(groups) if k in other)
+            subsets[members][i].extend(fs)
+            combo_groups[members].setdefault(k, {})[i] = fs
+    for per_folder in subsets.values():
+        for fs in per_folder.values():
+            fs.sort(key=lambda f: f.rel.as_posix().lower())
+    dups = [[fs for fs in g.values() if len(fs) > 1] for g in groups]
+    return subsets, combo_groups, dups
+
+
+def human(n: int) -> str:
+    x = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if x < 1024 or unit == "TB":
+            return f"{x:.0f} {unit}" if unit == "B" else f"{x:.1f} {unit}"
+        x /= 1024
+    return f"{n} B"
+
+
+def total(fs) -> str:
+    return human(sum(f.size for f in fs))
+
+
+def is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def existing_ancestor(p: Path) -> Path:
+    """The closest existing folder at or above p (dest may not exist yet)."""
+    while not p.exists():
+        p = p.parent
+    return p
+
+
+def unique_target(target: Path) -> Path:
+    stem, suffix = target.stem, target.suffix
+    i = 1
+    while True:
+        cand = target.with_name(f"{stem} ({i}){suffix}")
+        if not cand.exists():
+            return cand
+        i += 1
+
+
+def plan_moves(files: list[ImageFile], dest: Path, on_conflict: str):
+    """Return (moves, skipped) where moves = [(src, dst, renamed)]."""
+    moves, skipped = [], []
+    claimed: set[Path] = set()
+    for f in files:
+        target = dest / f.rel
+        if target.exists() or target in claimed:
+            if on_conflict == "skip":
+                skipped.append((f.path, target))
+                continue
+            cand = unique_target(target)
+            while cand in claimed:
+                cand = unique_target(cand.with_name(cand.stem + "x" + cand.suffix))
+            moves.append((f.path, cand, True))
+            claimed.add(cand)
+        else:
+            moves.append((f.path, target, False))
+            claimed.add(target)
+    return moves, skipped
+
+
+class Progress:
+    """One-line progress indicator on stderr (bar, %, files, bytes, speed, ETA)."""
+
+    def __init__(self, enabled: bool, verb: str, n_files: int, n_bytes: int):
+        self.enabled = enabled
+        self.tty = sys.stderr.isatty()
+        self.verb = verb
+        self.n_files, self.n_bytes = n_files, max(n_bytes, 1)
+        self.files_done = 0
+        self.bytes_done = 0
+        self.name = ""
+        self.start = time.monotonic()
+        self.last_draw = 0.0
+        self.drawn = False
+
+    def start_file(self, name: str) -> None:
+        self.name = name
+        self._draw(force=True)
+
+    def add_bytes(self, n: int) -> None:
+        self.bytes_done += n
+        self._draw()
+
+    def end_file(self) -> None:
+        self.files_done += 1
+        if self.enabled and not self.tty:
+            # not a terminal: one plain line per file instead of a live line
+            print(self._line(), file=sys.stderr)
+        else:
+            self._draw(force=True)
+
+    def message(self, text: str) -> None:
+        """Print a message without garbling the progress line."""
+        self._clear()
+        print(text, file=sys.stderr)
+        self._draw(force=True)
+
+    def finish(self) -> None:
+        self._clear()
+
+    def _line(self) -> str:
+        frac = min(self.bytes_done / self.n_bytes, 1.0)
+        elapsed = time.monotonic() - self.start
+        rate = self.bytes_done / elapsed if elapsed > 0.5 else 0
+        if rate and frac < 1:
+            eta = (self.n_bytes - self.bytes_done) / rate
+            eta_s = f"ETA {int(eta // 3600)}:{int(eta % 3600 // 60):02d}:{int(eta % 60):02d}"
+        else:
+            eta_s = ""
+        width = 20
+        bar = "#" * int(frac * width) + "-" * (width - int(frac * width))
+        speed = f"{human(int(rate))}/s" if rate else ""
+        return (f"{self.verb} [{bar}] {frac * 100:3.0f}%  "
+                f"{self.files_done}/{self.n_files} files  "
+                f"{human(self.bytes_done)} / {human(self.n_bytes)}  "
+                f"{speed}  {eta_s}  {self.name}")
+
+    def _draw(self, force: bool = False) -> None:
+        if not (self.enabled and self.tty):
+            return
+        now = time.monotonic()
+        if not force and now - self.last_draw < 0.1:
+            return
+        self.last_draw = now
+        cols = shutil.get_terminal_size((100, 20)).columns
+        sys.stderr.write("\r" + self._line()[: cols - 1].ljust(cols - 1))
+        sys.stderr.flush()
+        self.drawn = True
+
+    def _clear(self) -> None:
+        if self.drawn:
+            cols = shutil.get_terminal_size((100, 20)).columns
+            sys.stderr.write("\r" + " " * (cols - 1) + "\r")
+            sys.stderr.flush()
+            self.drawn = False
+
+
+def copy_file(src: Path, dst: Path, on_bytes) -> None:
+    """Copy src to dst in chunks (reporting progress), keeping timestamps.
+    Never overwrites: fails if dst exists.  Removes a partial dst on error."""
+    try:
+        with open(src, "rb") as fi, open(dst, "xb") as fo:
+            while True:
+                chunk = fi.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                fo.write(chunk)
+                on_bytes(len(chunk))
+        shutil.copystat(src, dst)
+    except BaseException:
+        if dst.exists():
+            try:
+                dst.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def move_file(src: Path, dst: Path, size: int, on_bytes) -> None:
+    """Rename if on the same volume, else copy then delete the original."""
+    if src.stat().st_dev == existing_ancestor(dst.parent).stat().st_dev:
+        os.rename(src, dst)
+        on_bytes(size)
+    else:
+        copy_file(src, dst, on_bytes)
+        os.unlink(src)
+
+
+def keep_order(rule: str):
+    """Sort key: the copy that sorts first is the one kept."""
+    def path_s(f):
+        return f.rel.as_posix().lower()
+    if rule == "shortest":
+        return lambda f: (len(f.rel.parts), len(path_s(f)), path_s(f))
+    if rule == "longest":
+        return lambda f: (-len(f.rel.parts), -len(path_s(f)), path_s(f))
+    if rule == "first":
+        return path_s
+    if rule == "oldest":
+        return lambda f: (f.path.stat().st_mtime, path_s(f))
+    if rule == "newest":
+        return lambda f: (-f.path.stat().st_mtime, path_s(f))
+    raise ValueError(rule)
+
+
+def delete_duplicates(dups, labels, args, show_progress) -> tuple[set, int]:
+    """Delete the extra copies in each folder's duplicate groups.
+
+    Every copy is checked against the kept one by SHA-256 first; copies that
+    are not byte-for-byte identical are left alone.
+    Returns (set of deleted paths, exit status)."""
+    order = keep_order(args.keep)
+    plan = []   # (label, keeper, [to delete])
+    to_hash = [f for d in dups for fs in d for f in fs if f._sha is None]
+    prog = Progress(show_progress, "Verifying", len(to_hash),
+                    sum(f.size for f in to_hash))
+    mismatched = 0
+    try:
+        for label, d in zip(labels, dups):
+            for fs in d:
+                fs = sorted(fs, key=order)
+                keeper, same = fs[0], []
+                for f in fs:
+                    if f._sha is None:
+                        prog.start_file(f"{label}/{f.rel}")
+                        f.sha256()
+                        prog.add_bytes(f.size)
+                        prog.end_file()
+                for f in fs[1:]:
+                    if f.sha256() == keeper.sha256():
+                        same.append(f)
+                    else:
+                        mismatched += 1
+                if same:
+                    plan.append((label, keeper, same))
+    finally:
+        prog.finish()
+
+    victims = [f for _, _, same in plan for f in same]
+    where = "permanently" if args.permanent else "to the Trash"
+    print(f"\nDuplicate removal ({where}), keeping the {args.keep} copy:")
+    print(f"  to delete: {len(victims)} files, {total(victims)}")
+    if mismatched:
+        print(f"  left alone: {mismatched} files that match by name/size but "
+              f"not by content")
+    if args.verbose or args.dry_run:
+        for label, keeper, same in plan:
+            print(f"  keep   [{label}] {keeper.rel}")
+            for f in same:
+                print(f"  delete [{label}] {f.rel}")
+    if not victims:
+        return set(), 0
+    if args.dry_run:
+        print("  Dry run: nothing was deleted.")
+        return set(), 0
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Not a terminal and --yes not given; nothing deleted.", file=sys.stderr)
+            return set(), 1
+        q = (f"PERMANENTLY delete {len(victims)} duplicate files? This cannot be undone."
+             if args.permanent else
+             f"Move {len(victims)} duplicate files to the Trash?")
+        if not confirm(q):
+            print("Nothing deleted.")
+            return set(), 0
+
+    deleted, failed = set(), 0
+    prog = Progress(show_progress, "Deleting" if args.permanent else "Trashing",
+                    len(victims), sum(f.size for f in victims))
+    try:
+        if args.permanent:
+            for f in victims:
+                prog.start_file(str(f.rel))
+                try:
+                    f.path.unlink()
+                    deleted.add(f.path)
+                except OSError as e:
+                    prog.message(f"  FAILED {f.path}: {e}")
+                    failed += 1
+                prog.add_bytes(f.size)
+                prog.end_file()
+        else:
+            batch_size = 100
+            for start in range(0, len(victims), batch_size):
+                batch = victims[start:start + batch_size]
+                prog.start_file(str(batch[0].rel))
+                subprocess.run(["trash", *[str(f.path) for f in batch]],
+                               capture_output=True)
+                for f in batch:   # check each file rather than trusting the exit code
+                    if f.path.exists():
+                        prog.message(f"  FAILED to trash {f.path}")
+                        failed += 1
+                    else:
+                        deleted.add(f.path)
+                    prog.add_bytes(f.size)
+                    prog.end_file()
+    finally:
+        prog.finish()
+    print(f"{'Deleted' if args.permanent else 'Moved to Trash'}: {len(deleted)} "
+          f"duplicate files, {human(sum(f.size for f in victims if f.path in deleted))}"
+          + (f"; {failed} failed" if failed else "") + ".")
+    return deleted, (1 if failed else 0)
+
+
+def confirm(question: str) -> bool:
+    try:
+        ans = input(f"{question} [y/N] ").strip().lower()
+    except EOFError:
+        return False
+    return ans in ("y", "yes")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Compare two or more folders of JPG/raw photos (recursively) "
+                    "and optionally move or copy the files that are only in A "
+                    "(the first folder).  With one folder, look for duplicates "
+                    "in it.",
+        epilog=__doc__[__doc__.index('How "the same file"'):],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("folders", type=Path, nargs="+", metavar="FOLDER",
+                    help="folders, labelled A, B, C, ... in the order given; "
+                         "with just one, it is searched for duplicates")
+    ap.add_argument("--match", choices=("name", "path", "content"), default="name",
+                    help="how files are matched: name = file name + size anywhere "
+                         "in the tree (default); path = relative path + size; "
+                         "content = SHA-256 of the bytes, any name/location")
+    ap.add_argument("--hash", action="store_true",
+                    help="with --match name/path, also require identical SHA-256 content")
+    ap.add_argument("--by-path", action="store_const", const="path", dest="match",
+                    help="shorthand for --match path")
+    ap.add_argument("-1", "--no-recurse-a", action="store_true",
+                    help="only look at files directly in A, not in its "
+                         "subfolders (other folders are still searched recursively)")
+    ap.add_argument("--summary", action="store_true",
+                    help="don't show the per-folder totals of files scanned; "
+                         "just the comparison")
+    ap.add_argument("-v", "--verbose", action="count", default=0,
+                    help="list the files in each category (-vv also lists files "
+                         "that are in every folder)")
+    ap.add_argument("-m", "--move", action="store_true",
+                    help="move files that are only in A into folder B, keeping "
+                         "their subfolders (A/x/y.jpg -> B/x/y.jpg); with 3+ "
+                         "folders --to is required")
+    ap.add_argument("-c", "--copy", action="store_true",
+                    help="copy (rather than move) the files that are only in A "
+                         "into B (or into --to DIR); A is left untouched")
+    ap.add_argument("--to", type=Path, metavar="DIR",
+                    help="move (or with --copy, copy) into DIR instead of B; "
+                         "implies --move; required with 3+ folders")
+    ap.add_argument("--on-conflict", choices=("skip", "rename"), default="skip",
+                    help="if the destination file already exists: skip it (default) "
+                         "or move/copy with a ' (1)' style suffix. Never overwrites.")
+    ap.add_argument("--delete-duplicates", action="store_true",
+                    help="within each folder, delete the extra copies of "
+                         "duplicate photos (keeping one, see --keep). Copies "
+                         "are first checked to be byte-for-byte identical. "
+                         "Files go to the Trash unless --permanent is given")
+    ap.add_argument("--keep", choices=("shortest", "longest", "first", "oldest", "newest"),
+                    help="which copy --delete-duplicates keeps (required with "
+                         "it): shortest / longest = the one with the fewest / "
+                         "most subfolders, then shortest / longest path; "
+                         "first = first alphabetically by path; oldest / "
+                         "newest = by modification time")
+    ap.add_argument("--permanent", action="store_true",
+                    help="with --delete-duplicates, delete for good instead of "
+                         "moving to the Trash")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="show what would be moved/copied/deleted, but don't do it")
+    prog = ap.add_mutually_exclusive_group()
+    prog.add_argument("-p", "--progress", dest="progress", action="store_true", default=None,
+                      help="show a progress indicator while moving/copying "
+                           "(default: on when output is a terminal)")
+    prog.add_argument("--no-progress", dest="progress", action="store_false",
+                      help="don't show a progress indicator")
+    ap.add_argument("-y", "--yes", action="store_true",
+                    help="don't ask for confirmation before moving/copying")
+    ap.add_argument("--no-prompt", action="store_true",
+                    help="without --move/--copy/--to, don't offer to move/copy files into B; just report")
+    args = ap.parse_args(argv)
+
+    n = len(args.folders)
+    if n == 1 and (args.move or args.copy or args.to is not None):
+        ap.error("with one folder there is nothing to move or copy; "
+                 "give a second folder to compare against")
+    if args.delete_duplicates and args.keep is None:
+        ap.error("--delete-duplicates needs --keep to say which copy to keep: "
+                 "shortest, longest, first, oldest or newest")
+    if args.keep is not None and not args.delete_duplicates:
+        ap.error("--keep only applies with --delete-duplicates")
+    if args.permanent and not args.delete_duplicates:
+        ap.error("--permanent only applies with --delete-duplicates")
+    if args.delete_duplicates and not args.permanent and not shutil.which("trash"):
+        ap.error("the macOS 'trash' command isn't available; use --permanent "
+                 "to delete duplicates for good")
+    if n > 26:
+        ap.error("at most 26 folders (A-Z)")
+    if n >= 3 and (args.move or args.copy) and args.to is None:
+        ap.error("with 3 or more folders, --to DIR is required to say where "
+                 "the files only in A should go")
+    labels = [chr(ord("A") + i) for i in range(n)]
+    roots = [p.expanduser().resolve() for p in args.folders]
+    for label, p in zip(labels, roots):
+        if not p.is_dir():
+            ap.error(f"folder {label} is not a directory: {p}")
+    for i in range(n):
+        for j in range(i + 1, n):
+            if roots[i] == roots[j]:
+                ap.error(f"folders {labels[i]} and {labels[j]} are the same")
+            if is_within(roots[i], roots[j]) or is_within(roots[j], roots[i]):
+                if args.delete_duplicates:
+                    ap.error(f"folders {labels[i]} and {labels[j]}: one is inside "
+                             f"the other; --delete-duplicates refuses to run")
+                print(f"warning: folders {labels[i]} and {labels[j]}: one is inside "
+                      f"the other; the inner folder's files are counted in both.",
+                      file=sys.stderr)
+    if args.hash and args.match == "content":
+        args.hash = False  # content matching already hashes
+    a_root = roots[0]
+    b_root = roots[1] if n > 1 else None
+
+    for i, (label, p) in enumerate(zip(labels, roots)):
+        note = "   (top level only)" if i == 0 and args.no_recurse_a else ""
+        print(f"{label}: {p}{note}")
+    files = [scan(p, recursive=not (i == 0 and args.no_recurse_a))
+             for i, p in enumerate(roots)]
+    subsets, combo_groups, dups = compare(files, args.match, args.hash)
+
+    how = {"name": "file name + size", "path": "relative path + size",
+           "content": "SHA-256 content"}[args.match]
+    if args.hash:
+        how += " + SHA-256 content"
+    print(f"Matching on: {how}\n")
+
+    # Every non-empty combination of folders: those that include A first,
+    # then those without A.  Within each, ordered by how many folders the
+    # file is in, so "Only in A" (what --move/--copy act on) comes first,
+    # then A+B, A+C, ..., then "In all".
+    combos = [frozenset(i for i in range(n) if mask >> i & 1)
+              for mask in range(1, 2 ** n)]
+    combos.sort(key=lambda s: (0 not in s, len(s), sorted(s)))
+
+    def combo_label(s) -> str:
+        if len(s) == n:
+            return {1: "Distinct photos", 2: "In both"}.get(n, "In all")
+        if len(s) == 1:
+            return f"Only in {labels[next(iter(s))]}"
+        return "In " + "+".join(labels[i] for i in sorted(s)) + " only"
+
+    width = 18
+
+    def row(label, fs):
+        print(f"  {label:<{width}}{len(fs):>8} files  {total(fs):>10}")
+
+    if not args.summary:
+        print("Image files scanned:")
+        for label, fs in zip(labels, files):
+            row(f"Folder {label}", fs)
+        print()
+    # Table: one column per folder (+ = the photo is there, - = it isn't),
+    # a "dup" column, then the number of distinct photos and their size.
+    # Extra copies within a folder get their own line underneath, with that
+    # folder's letter in the "dup" column.
+    mark_w = 2 * n - 1
+    note_w = 5
+
+    def marks(s) -> str:
+        return " ".join("+" if i in s else "-" for i in range(n))
+
+    def count_row(mark, note, count, nbytes):
+        print(f"  {mark:<{mark_w}}  {note:<{note_w}}{count:>10,}  {human(nbytes):>10}")
+
+    print(f"  {' '.join(labels):<{mark_w}}  {'dup':<{note_w}}{'files':>10}  {'size':>10}")
+    hidden = 0
+    first_without_a = next((s for s in combos if 0 not in s), None)
+    for s in combos:
+        if s == first_without_a:
+            print()   # blank line between the A and non-A groups
+        groups = combo_groups.get(s, {})
+        if n >= 5 and not groups:
+            hidden += 1
+            continue
+        # One count per distinct photo (one copy of each), then the extra
+        # copies that individual folders hold, indented underneath.
+        distinct_bytes = sum(next(iter(per.values()))[0].size for per in groups.values())
+        count_row(marks(s), "", len(groups), distinct_bytes)
+        for i in sorted(s):
+            extra = [f for per in groups.values() for f in per.get(i, [])[1:]]
+            if extra:
+                count_row("", labels[i], len(extra),
+                          sum(f.size for f in extra))
+    if hidden:
+        print(f"  ({hidden} folder combinations with no files not shown)")
+    if any(dups):
+        print("\n  Counts are distinct photos (one copy of each).  A letter in the "
+              "dup column\n  marks extra copies of those photos within that folder.  "
+              "Use -v to list them.")
+
+    if args.verbose:
+        for s in combos:
+            if len(s) == n and args.verbose < 2:
+                continue
+            per_folder = subsets.get(s, {})
+            counts = [len(per_folder.get(i, [])) for i in sorted(s)]
+            if n >= 5 and not any(counts):
+                continue
+            if len(set(counts)) == 1:
+                what = f"{counts[0]} files" + (" in each folder" if len(s) > 1 else "")
+            else:
+                what = ", ".join(f"{labels[i]}: {c}" for i, c in zip(sorted(s), counts))
+            print(f"\n{marks(s)}  {combo_label(s)} ({what}):")
+            for i in sorted(s):
+                for f in per_folder.get(i, []):
+                    prefix = "" if len(s) == 1 else f"[{labels[i]}] "
+                    print(f"  {prefix}{f.rel}   [{human(f.size)}]")
+        for label, d in zip(labels, dups):
+            if d:
+                print(f"\nDuplicates within {label}:")
+                for fs in d:
+                    print("  " + "  ==  ".join(str(f.rel) for f in fs))
+
+    show_progress = args.progress if args.progress is not None else sys.stderr.isatty()
+
+    # ---- deleting duplicates ------------------------------------------------
+    status = 0
+    deleted: set = set()
+    if args.delete_duplicates:
+        if any(dups):
+            deleted, status = delete_duplicates(dups, labels, args, show_progress)
+        else:
+            print("\nNo duplicates to delete.")
+
+    # ---- moving / copying -------------------------------------------------
+    if n == 1:
+        return status
+    a_only = [f for f in subsets.get(frozenset({0}), {}).get(0, [])
+              if f.path not in deleted]
+    if not a_only:
+        return status
+
+    copying = args.copy
+    verb, Verb, past = (("copy", "Copy", "copied") if copying
+                        else ("move", "Move", "moved"))
+
+    if args.to is not None:
+        dest = args.to.expanduser().resolve()
+    elif args.move or args.copy:
+        dest = b_root
+    else:
+        # Nothing requested: in a terminal, offer to move into B
+        # (only with exactly two folders; with more, --to is required).
+        if n >= 3 or args.no_prompt or args.dry_run or not sys.stdin.isatty():
+            return 0
+        print()
+        if not confirm(f"Move the {len(a_only)} files that are only in A into B ({b_root})?"):
+            return 0
+        dest = b_root
+        args.yes = True   # already confirmed; the plan is still printed below
+
+    if is_within(dest, a_root):
+        print(f"error: destination {dest} is inside folder A; refusing to {verb}.",
+              file=sys.stderr)
+        return 2
+    if dest.exists() and not dest.is_dir():
+        print(f"error: destination {dest} exists and is not a folder.", file=sys.stderr)
+        return 2
+
+    moves, skipped = plan_moves(a_only, dest, args.on_conflict)
+    sizes = {f.path: f.size for f in a_only}
+    renamed = sum(1 for _, _, r in moves if r)
+    print(f"\n{Verb} plan -> {dest}")
+    print(f"  to {verb}: {len(moves)} files, {human(sum(sizes[s] for s, _, _ in moves))}"
+          + (f" ({renamed} renamed to avoid overwriting)" if renamed else ""))
+    if skipped:
+        print(f"  skipped (already exist at destination): {len(skipped)} files, "
+              f"{human(sum(sizes[s] for s, _ in skipped))}")
+    if args.verbose or args.dry_run:
+        for src, dst, r in moves:
+            print(f"  {src.relative_to(a_root)}  ->  {dst}" + ("   (renamed)" if r else ""))
+        for src, dst in skipped:
+            print(f"  SKIP {src.relative_to(a_root)}  (exists: {dst})")
+
+    # ---- free-space check ---------------------------------------------------
+    # Moves within the destination's volume are just renames (no extra space
+    # needed); moves from another volume, and all copies, need room.
+    volume = existing_ancestor(dest)
+    dest_dev = volume.stat().st_dev
+    cross = [s for s, _, _ in moves if copying or s.stat().st_dev != dest_dev]
+    needed = sum(sizes[s] for s in cross)
+    if cross:
+        # small allowance for filesystem block rounding / metadata
+        needed_with_margin = needed + len(cross) * 64 * 1024 + needed // 100
+        free = shutil.disk_usage(volume).free
+        print(f"  space needed on destination volume: {human(needed)}  "
+              f"(free: {human(free)})")
+        if free < needed_with_margin:
+            print(f"\nWARNING: not enough free space on the destination volume "
+                  f"({volume}).\n  Need about {human(needed_with_margin)} "
+                  f"(incl. a small safety margin), only {human(free)} free.\n"
+                  f"  Nothing was {past}.", file=sys.stderr)
+            return 3
+    else:
+        print("  same volume as destination: no extra space needed")
+
+    if args.dry_run:
+        print(f"\nDry run: nothing was {past}.")
+        return 0
+    if not moves:
+        return 0
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print(f"Not a terminal and --yes not given; nothing {past}.", file=sys.stderr)
+            return 1
+        if not confirm(f"{Verb} {len(moves)} files to {dest}?"):
+            print(f"Nothing {past}.")
+            return 0
+
+    show_progress = args.progress if args.progress is not None else sys.stderr.isatty()
+    prog = Progress(show_progress, "Copying" if copying else "Moving",
+                    len(moves), sum(sizes[s] for s, _, _ in moves))
+    moved, failed = 0, 0
+    try:
+        for src, dst, _ in moves:
+            prog.start_file(str(src.relative_to(a_root)))
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():   # appeared since planning -- never overwrite
+                    prog.message(f"  SKIP (now exists) {dst}")
+                    failed += 1
+                    prog.add_bytes(sizes[src])
+                    continue
+                if copying:
+                    copy_file(src, dst, prog.add_bytes)
+                else:
+                    move_file(src, dst, sizes[src], prog.add_bytes)
+                moved += 1
+            except OSError as e:
+                prog.message(f"  FAILED {src}: {e}")
+                failed += 1
+            finally:
+                prog.end_file()
+    finally:
+        prog.finish()
+    print(f"{past.capitalize()} {moved} files" + (f", {failed} failed/skipped" if failed else "")
+          + (f", {len(skipped)} skipped (already existed)" if skipped else "") + ".")
+    return 1 if failed else status
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)
